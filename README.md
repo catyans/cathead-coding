@@ -26,6 +26,10 @@ Cathead Coding is an open-source, Gemini-ready coding agent CLI powered by [Deep
 - Workspace-write file and shell sandbox
 - Durable local sessions with `--resume` and workspace-aware `--continue`
 - Live streaming, tool activity, approvals, and user questions
+- Terminal-native Markdown for headings, code blocks, lists, task lists, tables, and links
+- Plan mode with rendered review, Todo progress, token/context pressure, and auto-compaction
+- Model switching, session search/rename/fork, Git worktree status, and background job views
+- In-process and forked subagents with live “cat team” status
 - Workspace instruction and local Skill discovery
 
 ## Requirements
@@ -84,24 +88,39 @@ cathead --cwd /path/to/project --resume session-abc123
 | `CATHEAD_PROVIDER`     | `google`              | DSH provider route                   |
 | `CATHEAD_MODEL`        | `gemini-2.5-flash`    | Model id                             |
 | `CATHEAD_SESSION_ROOT` | `~/.cathead/sessions` | Durable DSH sessions                 |
+| `CATHEAD_QUERY_PATH`   | `~/.cathead/*.sqlite` | Derived local session-search index   |
 | `CATHEAD_DSH_CONFIG`   | bundled config        | Alternate Cordis runtime composition |
 
 The default runtime is declared in [`config/cordis.yml`](config/cordis.yml). This explicit composition is the product boundary between Cathead Coding and DSH; deployments can replace it without forking either project.
 
 ## Interactive controls
 
-| Input                      | Behavior                                                    |
-| -------------------------- | ----------------------------------------------------------- |
-| `Enter`                    | Send now, or queue as the next turn while Cathead is busy   |
-| `Alt-Enter`                | Steer at the next tool boundary                             |
-| `Esc`                      | Cancel the current turn; the interactive session stays open |
-| `Ctrl-C`                   | Cancel while busy; press twice while idle to exit           |
-| `Ctrl-D`                   | Exit while the input is empty                               |
-| `/auto <objective>`        | Start a goal capped at 16 rounds or 30 minutes              |
-| `/continue [guidance]`     | Add another bounded goal tranche                            |
-| `/pause` / `/cancel`       | Pause an auto goal or cancel the current turn               |
-| `/queue` / `/steer <text>` | Inspect queued work or inject guidance                      |
-| `/clear` / `/exit`         | Clear the view or close Cathead                             |
+| Input                            | Behavior                                                    |
+| -------------------------------- | ----------------------------------------------------------- |
+| Input                            | Behavior                                                    |
+| -------------------------------- | ----------------------------------------------------------- |
+| `Enter`                          | Send now, or queue as the next turn while Cathead is busy   |
+| `Shift-Enter` / `Ctrl-Enter`     | Insert a newline in the composer                            |
+| `Alt-Enter`                      | Steer at the next tool boundary                             |
+| `↑` / `↓`                        | Browse prompt history                                       |
+| `PageUp` / `PageDown`            | Page through blocks in the latest Markdown answer           |
+| `Esc`                            | Cancel the current turn; the interactive session stays open |
+| `Ctrl-C`                         | Cancel while busy; press twice while idle to exit           |
+| `Ctrl-D`                         | Exit while the input is empty                               |
+| `/plan [task]` / `/plan off`     | Enter planning mode, optionally with a task, or leave it    |
+| `/compact`                       | Compact eligible conversation history                       |
+| `/auto <objective>`              | Start a goal capped at 16 rounds or 30 minutes              |
+| `/continue [guidance]`           | Add another bounded goal tranche                            |
+| `/pause` / `/cancel`             | Pause an auto goal or cancel the current turn               |
+| `/queue` / `/steer <text>`       | Inspect queued work or inject guidance                      |
+| `/sessions [query]`              | List or search durable sessions                             |
+| `/rename <title>` / `/fork`      | Rename or fork the current session                          |
+| `/models` / `/model <route>`     | List models or switch provider/model and reasoning effort   |
+| `/context` / `/diff` / `/agents` | Inspect token usage, Git state, or the subagent team        |
+| `/clear` / `/exit`               | Clear the view or close Cathead                             |
+
+Assistant replies and plan reviews are rendered as terminal-native Markdown. Images do not attempt
+to draw sixels or Kitty graphics; Cathead shows their alt text and path/URL so output remains portable.
 
 Interactive mode intentionally requires a real TTY. Use `cathead run` for pipes, task runners, logs, and CI; Cathead will never silently turn an interactive invocation into a one-shot request.
 
@@ -120,7 +139,9 @@ DSH Host ApiProxy + Cordis composition
           ├── agent spine
           ├── workspace sandbox
           ├── filesystem + Bash tools
-          ├── goals + approval/question providers
+          ├── plans, goals, Todo, compaction, and token meter
+          ├── background jobs + subagent providers
+          ├── approval/question providers
           └── durable sessions + projection cache
 ```
 
@@ -142,12 +163,10 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Security r
 
 ## Roadmap
 
-- Rich file diffs and tool cards
-- Interactive session picker and history search
-- Plan mode
-- Model picker
+- Full-screen diff viewer and richer per-tool cards
+- Keyboard-driven session/model picker overlays
+- Fine-grained scrolling inside very large code blocks and subagent transcript panes
 - Windows PowerShell composition
-- Subagent “cat team” view
 
 ## License
 

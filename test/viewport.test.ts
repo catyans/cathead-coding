@@ -16,11 +16,11 @@ describe('terminal viewport', () => {
     expect(fitted.map((item) => item.id)).toEqual(['two', 'three', 'four'])
   })
 
-  it('truncates one oversized message instead of overflowing the terminal', () => {
+  it('budgets one oversized assistant message without corrupting its Markdown source', () => {
     const fitted = fitTranscript([message('long', 'x'.repeat(400))], 5, 20)
     expect(fitted).toHaveLength(1)
-    expect(fitted[0]?.text.endsWith('…')).toBe(true)
-    expect(fitted[0]!.text.length).toBeLessThan(400)
+    expect(fitted[0]?.text).toHaveLength(400)
+    expect(fitted[0]?.maxRows).toBe(3)
   })
 
   it('clamps streaming text by wrapped rows', () => {

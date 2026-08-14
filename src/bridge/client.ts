@@ -22,6 +22,7 @@ export interface BridgeClientOptions {
 interface PendingRequest {
   resolve(value: unknown): void
   reject(error: Error): void
+  timer: NodeJS.Timeout
 }
 
 export class BridgeClient {
@@ -60,10 +61,22 @@ export class BridgeClient {
     if (this.closed) return Promise.reject(new Error('Cathead runtime is closed'))
     const id = randomUUID()
     return new Promise<T>((resolveRequest, reject) => {
-      this.pending.set(id, { resolve: (value) => resolveRequest(value as T), reject })
+      const timeoutMs = method === 'shutdown' ? 3000 : 60000
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new Error(`Cathead runtime request timed out: ${method}`))
+      }, timeoutMs)
+      timer.unref()
+      this.pending.set(id, {
+        resolve: (value) => resolveRequest(value as T),
+        reject,
+        timer,
+      })
       const frame = { protocol: BRIDGE_PROTOCOL, id, method, params }
       this.child.stdin.write(`${JSON.stringify(frame)}\n`, (error) => {
         if (error) {
+          const pending = this.pending.get(id)
+          if (pending) clearTimeout(pending.timer)
           this.pending.delete(id)
           reject(error)
         }
@@ -114,6 +127,7 @@ export class BridgeClient {
     if (!('id' in frame) || !frame.id) return
     const pending = this.pending.get(frame.id)
     if (!pending) return
+    clearTimeout(pending.timer)
     this.pending.delete(frame.id)
     if (frame.error) {
       const error = new Error(frame.error.message)
@@ -125,7 +139,10 @@ export class BridgeClient {
   }
 
   private failAll(error: Error): void {
-    for (const pending of this.pending.values()) pending.reject(error)
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer)
+      pending.reject(error)
+    }
     this.pending.clear()
   }
 }

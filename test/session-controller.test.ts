@@ -3,6 +3,7 @@ import {
   SessionController,
   approvalResponse,
   questionResponse,
+  questionsResponse,
   type BridgeTransport,
 } from '../src/controller/session-controller.js'
 import {
@@ -34,6 +35,8 @@ class FakeBridge implements BridgeTransport {
       'session.list': ok({ items: [] }),
       'session.create': ok({ sessionId: 'session-test' }),
       'session.history': ok({ events: [], hasMore: false, projections: { values: {} } }),
+      'session.models': ok({ groups: [] }),
+      'subagent.list': ok({ entries: [], parentAvailable: true }),
       'session.prompt': ok({ accepted: true }),
       'session.cancel': ok({ accepted: true }),
       'session.updateQueue': ok({ accepted: true }),
@@ -238,6 +241,117 @@ describe('SessionController', () => {
     await controller.close()
   })
 
+  it('maps multi-question and multi-select answers without losing plan-review intent', async () => {
+    const { bridge, controller } = await setup()
+    bridge.mux(
+      {
+        type: 'question/requested',
+        sessionId: 'session-test',
+        questions: [
+          {
+            id: 'review',
+            header: 'Review plan',
+            question: 'Proceed?',
+            detail: '# Plan\n- test it',
+            intent: { kind: 'plan-review', approve: 'Approve' },
+            options: [{ label: 'Approve' }, { label: 'Revise' }],
+          },
+          {
+            id: 'checks',
+            question: 'Which checks?',
+            multiSelect: true,
+            options: [{ label: 'Unit' }, { label: 'E2E' }, { label: 'Lint' }],
+          },
+        ],
+      },
+      'question-many',
+    )
+    const interaction = controller.getSnapshot().interaction
+    if (!interaction || interaction.kind !== 'question') throw new Error('question missing')
+    expect(interaction.questions[0]).toMatchObject({
+      header: 'Review plan',
+      detail: '# Plan\n- test it',
+      intent: { kind: 'plan-review', approve: 'Approve' },
+    })
+    expect(questionsResponse(interaction, ['1', '1,3']).answers).toEqual([
+      { id: 'review', selected: ['Approve'] },
+      { id: 'checks', selected: ['Unit', 'Lint'] },
+    ])
+    await controller.close()
+  })
+
+  it('projects plan, todo, context, jobs, and subagent state into the client view', async () => {
+    const { bridge, controller } = await setup({
+      'subagent.list': ok({
+        parentAvailable: true,
+        entries: [
+          {
+            kind: 'agent',
+            id: 'agent-1',
+            mode: 'continuable',
+            activity: 'running',
+            label: 'tester',
+            hasChildren: false,
+          },
+        ],
+      }),
+    })
+    bridge.mux({
+      type: 'session/projection',
+      sessionId: 'session-test',
+      key: 'plan',
+      value: { active: true, pending: false },
+    })
+    bridge.mux({
+      type: 'session/projection',
+      sessionId: 'session-test',
+      key: 'todos',
+      value: [
+        { content: 'render Markdown', status: 'completed' },
+        { content: 'run tests', status: 'in_progress' },
+      ],
+    })
+    bridge.mux({
+      type: 'session/projection',
+      sessionId: 'session-test',
+      key: 'contextPressure',
+      value: { pressureTokens: 1000, projectedTokens: 1200, contextWindow: 8000 },
+    })
+    bridge.mux({
+      type: 'session/projection',
+      sessionId: 'session-test',
+      key: 'tokenUsage',
+      value: {
+        uncachedInputTokens: 1000,
+        outputTokens: 200,
+        cacheReadTokens: 300,
+        cacheWriteTokens: 20,
+      },
+    })
+    bridge.mux({
+      type: 'session/jobs',
+      sessionId: 'session-test',
+      jobs: [{ id: 'job-1', kind: 'bash', label: 'vitest', status: 'running', startedAt: 1 }],
+    })
+    await vi.waitFor(() => expect(controller.getSnapshot().subagents).toHaveLength(1))
+    expect(controller.getSnapshot()).toMatchObject({
+      plan: { active: true, pending: false },
+      todos: [
+        { content: 'render Markdown', status: 'completed' },
+        { content: 'run tests', status: 'in_progress' },
+      ],
+      context: {
+        pressureTokens: 1000,
+        projectedTokens: 1200,
+        contextWindow: 8000,
+        outputTokens: 200,
+      },
+      jobs: [{ id: 'job-1', status: 'running' }],
+      subagents: [{ id: 'agent-1', activity: 'running' }],
+    })
+    await controller.close()
+  })
+
   it('folds tool calls and nested tool results into one completed activity', async () => {
     const { bridge, controller } = await setup()
     bridge.sessionEvent('tool/call', {
@@ -267,13 +381,36 @@ describe('SessionController', () => {
     await controller.close()
   })
 
+  it('clears partial reasoning and settles running tools when a turn is cancelled', async () => {
+    const { bridge, controller } = await setup()
+    bridge.sessionEvent('assistant/chunk', {
+      turn: 1,
+      step: 1,
+      chunk: { type: 'reasoning-delta', index: 0, text: 'unfinished thought' },
+    })
+    bridge.sessionEvent('tool/call', {
+      callId: 'call-running',
+      name: 'bash',
+      arguments: JSON.stringify({ command: 'sleep 10' }),
+    })
+    bridge.sessionEvent('turn/end', { turn: 1, reason: { kind: 'cancelled' } })
+    expect(controller.getSnapshot()).toMatchObject({
+      reasoningText: '',
+      streamingText: '',
+      completedTurns: 1,
+      tools: [{ callId: 'call-running', status: 'error' }],
+    })
+    await controller.close()
+  })
+
   it('resumes the first non-blank workspace session without creating a new one', async () => {
     const cwd = process.cwd()
     const bridge = new FakeBridge({
       'session.list': ok({
         items: [
-          { sessionId: 'blank', cwd, blank: true },
-          { sessionId: 'latest', cwd },
+          { sessionId: 'newer', cwd, updatedAt: 20 },
+          { sessionId: 'blank', cwd, blank: true, updatedAt: 30 },
+          { sessionId: 'older', cwd, updatedAt: 10 },
           { sessionId: 'other', cwd: '/tmp/elsewhere' },
         ],
       }),
@@ -285,10 +422,10 @@ describe('SessionController', () => {
       model: 'fake-model',
       continueLatest: true,
     })
-    expect(controller.getSnapshot().sessionId).toBe('latest')
+    expect(controller.getSnapshot().sessionId).toBe('newer')
     expect(bridge.calls.some((call) => call.method === 'session.create')).toBe(false)
     expect(bridge.calls.find((call) => call.method === 'session.history')?.params).toMatchObject({
-      sessionId: 'latest',
+      sessionId: 'newer',
     })
     await controller.close()
   })

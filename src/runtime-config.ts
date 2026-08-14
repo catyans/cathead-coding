@@ -25,6 +25,9 @@ export function normalizedRuntimeEnvironment(
   env.DSH_HOME = env.DSH_HOME ?? catheadHome
   env.DSH_SESSION_ROOT = resolve(env.CATHEAD_SESSION_ROOT ?? join(catheadHome, 'sessions'))
   env.CATHEAD_STORAGE_ROOT = resolve(env.CATHEAD_STORAGE_ROOT ?? join(catheadHome, 'storage'))
+  env.CATHEAD_QUERY_PATH = resolve(
+    env.CATHEAD_QUERY_PATH ?? join(catheadHome, 'session-query.sqlite'),
+  )
   env.CATHEAD_PROVIDER = options.provider
   env.CATHEAD_MODEL = options.model
   env.CATHEAD_DSH_CONFIG = resolve(env.CATHEAD_DSH_CONFIG ?? defaultConfigPath())

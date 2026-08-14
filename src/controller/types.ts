@@ -1,3 +1,5 @@
+import type { GitSnapshot } from '../workspace/git.js'
+
 export type ControllerPhase =
   | 'starting'
   | 'idle'
@@ -31,6 +33,50 @@ export interface QueuedPrompt {
   createdAt: number
 }
 
+export interface TodoItem {
+  content: string
+  status: 'pending' | 'in_progress' | 'completed'
+}
+
+export interface ContextState {
+  pressureTokens?: number
+  projectedTokens?: number
+  contextWindow?: number
+  systemTokens: number
+  toolsTokens: number
+  messageTokens: number
+  uncachedInputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+}
+
+export interface BackgroundJob {
+  id: string
+  kind: string
+  label: string
+  status: 'running' | 'stopping' | 'completed' | 'killed' | 'failed'
+  detail?: string
+  startedAt: number
+  finishedAt?: number
+}
+
+export interface SubagentState {
+  id: string
+  mode: 'one-shot' | 'continuable' | 'diagnostic'
+  activity: 'running' | 'inactive' | 'unavailable'
+  label?: string
+  hasChildren: boolean
+}
+
+export interface ModelOption {
+  provider: string
+  providerName: string
+  id: string
+  name: string
+  reasoningEfforts: Array<{ id: string; name: string }>
+}
+
 export interface GoalState {
   id: string
   revision: number
@@ -59,6 +105,9 @@ export type InteractionRequest =
         question: string
         options?: Array<{ label: string; description?: string }>
         multiSelect?: boolean
+        header?: string
+        detail?: string
+        intent?: { kind: 'plan-review'; approve: string }
       }>
     }
 
@@ -79,6 +128,13 @@ export interface ControllerState {
   completedTurns: number
   lastSeq: number
   autoDeadline: number | null
+  todos: TodoItem[]
+  plan: { active: boolean; pending: boolean } | null
+  context: ContextState
+  jobs: BackgroundJob[]
+  subagents: SubagentState[]
+  models: ModelOption[]
+  git: GitSnapshot
 }
 
 export type ControllerOutputEvent =

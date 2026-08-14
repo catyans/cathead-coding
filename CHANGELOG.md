@@ -4,6 +4,34 @@ All notable changes to this project will be documented here. The format follows 
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-08-15
+
+### Added
+
+- Terminal-native Markdown rendering for headings, inline styles, fenced code, quotes, lists,
+  task lists, tables, links, and portable image fallbacks.
+- Plan mode with Markdown plan review, structured Todo projection, token/context metering,
+  `/compact`, and automatic tool-result pruning.
+- Model catalog/switching, session search/rename/fork, Git worktree summaries, background jobs,
+  and continuable or forked subagents.
+- Multiline editing, cursor movement, prompt history, and multi-question/multi-select interaction UI.
+- PageUp/PageDown navigation across blocks in long Markdown answers.
+- Headless task timeout and signal-aware shutdown.
+
+### Changed
+
+- Bash may use the bounded DSH background-job facility; running jobs stay visible in the TUI.
+- Tool activity now separates operation labels from arguments/results and reasoning has a compact
+  live indicator.
+- The private bridge dispatches registered DSH slash commands directly. This works around the rc.6
+  Host ApiProxy prompt path accepting the command response shape without executing commands.
+
+### Fixed
+
+- Optional model and subagent catalogs no longer produce unhandled rejections with older bridges.
+- `cathead run /plan` and `cathead run /compact` no longer become model chat or wait forever.
+- Latest-workspace resume now sorts by update time before selecting a session.
+
 ## [0.2.0] - 2026-08-14
 
 ### Added

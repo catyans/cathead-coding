@@ -12,7 +12,7 @@ import { doctor } from './doctor.js'
 import { defaultConfigPath, normalizedRuntimeEnvironment } from './runtime-config.js'
 import { App } from './ui/app.js'
 
-const VERSION = '0.2.0'
+const VERSION = '0.3.0'
 
 interface CommonOptions {
   cwd: string
@@ -27,6 +27,7 @@ interface CommonOptions {
 interface RunOptions extends CommonOptions {
   auto?: boolean
   output: 'text' | 'jsonl'
+  timeout: string
 }
 
 function common(command: Command): Command {
@@ -82,6 +83,14 @@ function enterAlternateScreen(): () => void {
 
 async function runOnce(prompt: string, options: RunOptions): Promise<void> {
   const controller = await controllerFrom(options)
+  let interrupted = false
+  const onSignal = (): void => {
+    interrupted = true
+    void controller.cancel().finally(() => controller.close())
+  }
+  process.once('SIGINT', onSignal)
+  process.once('SIGTERM', onSignal)
+  process.once('SIGHUP', onSignal)
   let streamedText = false
   const unsubscribeOutput = controller.onOutput((event) => {
     if (options.output === 'jsonl') {
@@ -114,8 +123,35 @@ async function runOnce(prompt: string, options: RunOptions): Promise<void> {
   const startingTurns = controller.getSnapshot().completedTurns
   try {
     if (options.auto) await controller.startAuto(prompt)
-    else await controller.send(prompt)
-    const state = await controller.waitForCompletion(startingTurns)
+    else {
+      const commandText = await controller.send(prompt)
+      if (commandText !== undefined && !prompt.trim().match(/^\/plan\s+\S/)) {
+        if (options.output === 'jsonl') {
+          process.stdout.write(
+            `${JSON.stringify({ version: 1, type: 'command', text: commandText })}\n`,
+          )
+        } else {
+          process.stdout.write(`${commandText}\n`)
+        }
+        return
+      }
+    }
+    const timeoutSeconds = Number(options.timeout)
+    if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
+      throw new Error('--timeout must be a positive number of seconds')
+    }
+    let state
+    try {
+      state = await controller.waitForCompletion(startingTurns, timeoutSeconds * 1000)
+    } catch (error) {
+      if (!interrupted) throw error
+      process.exitCode = 130
+      return
+    }
+    if (interrupted) {
+      process.exitCode = 130
+      return
+    }
     if (options.output === 'text') {
       if (!streamedText) {
         const final = state.messages.findLast((message) => message.role === 'assistant')
@@ -127,6 +163,9 @@ async function runOnce(prompt: string, options: RunOptions): Promise<void> {
       process.exitCode = 2
     }
   } finally {
+    process.removeListener('SIGINT', onSignal)
+    process.removeListener('SIGTERM', onSignal)
+    process.removeListener('SIGHUP', onSignal)
     unsubscribeOutput()
     unsubscribeState()
     await controller.close()
@@ -146,6 +185,14 @@ common(program)
     }
     const restoreScreen = enterAlternateScreen()
     let controller: SessionController | undefined
+    let stopping = false
+    const onSignal = (): void => {
+      if (stopping) return
+      stopping = true
+      void controller?.close().finally(() => process.exit(130))
+    }
+    process.once('SIGTERM', onSignal)
+    process.once('SIGHUP', onSignal)
     try {
       controller = await controllerFrom(options)
       const instance = render(
@@ -157,6 +204,8 @@ common(program)
       )
       await instance.waitUntilExit()
     } finally {
+      process.removeListener('SIGTERM', onSignal)
+      process.removeListener('SIGHUP', onSignal)
       await controller?.close()
       restoreScreen()
     }
@@ -168,10 +217,11 @@ program
   .argument('<prompt...>', 'task for Cathead Coding')
   .option('--auto', 'continue through goal rounds (16 rounds or 30 minutes)')
   .option('--output <format>', 'text or jsonl', 'text')
+  .option('--timeout <seconds>', 'maximum wall time for a headless task', '600')
   .action(
     async (
       promptParts: string[],
-      localOptions: Pick<RunOptions, 'auto' | 'output'>,
+      localOptions: Pick<RunOptions, 'auto' | 'output' | 'timeout'>,
       command: Command,
     ) => {
       const options = { ...command.optsWithGlobals(), ...localOptions } as RunOptions

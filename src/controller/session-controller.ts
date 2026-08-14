@@ -2,6 +2,7 @@ import { resolve } from 'node:path'
 import type { BridgeClient } from '../bridge/client.js'
 import type { BridgeNotification } from '../bridge/protocol.js'
 import type {
+  BackgroundJob,
   ControllerOutputEvent,
   ControllerState,
   GoalState,
@@ -10,6 +11,7 @@ import type {
   ToolActivity,
   TranscriptMessage,
 } from './types.js'
+import { inspectGit } from '../workspace/git.js'
 
 export interface SessionControllerOptions {
   client: BridgeTransport
@@ -145,6 +147,28 @@ export class SessionController {
       completedTurns: 0,
       lastSeq: -1,
       autoDeadline: null,
+      todos: [],
+      plan: null,
+      context: {
+        systemTokens: 0,
+        toolsTokens: 0,
+        messageTokens: 0,
+        uncachedInputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+      },
+      jobs: [],
+      subagents: [],
+      models: [],
+      git: {
+        available: false,
+        branch: '',
+        changedFiles: 0,
+        additions: 0,
+        deletions: 0,
+        summary: 'checking…',
+      },
     }
   }
 
@@ -166,13 +190,13 @@ export class SessionController {
     return () => this.outputListeners.delete(listener)
   }
 
-  async send(text: string, mode: 'queue' | 'steer' = 'queue'): Promise<void> {
+  async send(text: string, mode: 'queue' | 'steer' = 'queue'): Promise<string | undefined> {
     const prompt = text.trim()
-    if (!prompt) return
+    if (!prompt) return undefined
     const generation = ++this.generation
     if (!this.state.running) this.patch({ phase: 'dispatching', error: null })
     try {
-      unwrap(
+      const value = unwrap<{ accepted: true; command?: { kind: 'success'; text?: string } }>(
         await this.client.request('session.prompt', {
           sessionId: this.state.sessionId,
           mode,
@@ -180,10 +204,118 @@ export class SessionController {
           clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         }),
       )
+      return value.command?.text
     } catch (error) {
       if (generation === this.generation) this.fail(error)
       throw error
     }
+  }
+
+  async refreshWorkspace(): Promise<void> {
+    const git = await inspectGit(this.state.cwd)
+    if (this.state.phase !== 'closed') this.patch({ git })
+  }
+
+  async refreshCatalog(): Promise<void> {
+    const [modelsResult, subagentsResult] = await Promise.allSettled([
+      this.client.request('session.models', { sessionId: this.state.sessionId }),
+      this.client.request('subagent.list', { parentSessionId: this.state.sessionId }),
+    ])
+    if (modelsResult.status === 'fulfilled') {
+      try {
+        const value = unwrap<Record<string, unknown>>(modelsResult.value)
+        const groups = array(value.groups)
+        this.patch({
+          models: groups.flatMap((rawGroup) => {
+            const group = record(rawGroup) ?? {}
+            return array(group.models).map((rawModel) => {
+              const model = record(rawModel) ?? {}
+              const reasoning = record(model.reasoning)
+              return {
+                provider: stringValue(group.id),
+                providerName: stringValue(group.name, stringValue(group.id)),
+                id: stringValue(model.id),
+                name: stringValue(model.name, stringValue(model.id)),
+                reasoningEfforts: array(reasoning?.efforts).map((rawEffort) => {
+                  const effort = record(rawEffort) ?? {}
+                  return { id: stringValue(effort.id), name: stringValue(effort.name) }
+                }),
+              }
+            })
+          }),
+        })
+      } catch {
+        // Catalogs are optional: older/custom bridges may not expose them.
+      }
+    }
+    if (subagentsResult.status === 'fulfilled') {
+      try {
+        const value = unwrap<Record<string, unknown>>(subagentsResult.value)
+        this.patch({
+          subagents: array(value.entries).map((rawEntry) => {
+            const entry = record(rawEntry) ?? {}
+            if (entry.kind === 'diagnostic') {
+              return {
+                id: stringValue(entry.id),
+                mode: 'diagnostic' as const,
+                activity: 'unavailable' as const,
+                label: stringValue(entry.reason),
+                hasChildren: false,
+              }
+            }
+            return {
+              id: stringValue(entry.id),
+              mode: entry.mode === 'continuable' ? ('continuable' as const) : ('one-shot' as const),
+              activity: entry.activity === 'running' ? ('running' as const) : ('inactive' as const),
+              ...(typeof entry.label === 'string' ? { label: entry.label } : {}),
+              hasChildren: entry.hasChildren === true,
+            }
+          }),
+        })
+      } catch {
+        // Subagent discovery is best-effort and must not break the main session.
+      }
+    }
+  }
+
+  async listSessions(query?: string): Promise<Array<Record<string, unknown>>> {
+    if (query?.trim()) {
+      return unwrap<{ items: Array<Record<string, unknown>> }>(
+        await this.client.request('session.search', { query: query.trim() }),
+      ).items
+    }
+    return unwrap<{ items: Array<Record<string, unknown>> }>(
+      await this.client.request('session.list'),
+    ).items
+  }
+
+  async renameSession(title: string): Promise<string> {
+    const value = unwrap<{ title: string }>(
+      await this.client.request('session.rename', {
+        sessionId: this.state.sessionId,
+        title,
+      }),
+    )
+    return value.title
+  }
+
+  async forkSession(): Promise<string> {
+    const value = unwrap<{ sessionId: string }>(
+      await this.client.request('session.fork', { sessionId: this.state.sessionId }),
+    )
+    return value.sessionId
+  }
+
+  async selectModel(provider: string, model: string, reasoningEffort?: string): Promise<void> {
+    unwrap(
+      await this.client.request('session.selectModel', {
+        sessionId: this.state.sessionId,
+        provider,
+        model,
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+      }),
+    )
+    this.patch({ model })
   }
 
   async cancel(): Promise<void> {
@@ -285,13 +417,26 @@ export class SessionController {
     this.patch({ interaction: null, phase: this.state.running ? 'running' : 'idle' })
   }
 
-  async waitForCompletion(startingTurns = this.state.completedTurns): Promise<ControllerState> {
+  async waitForCompletion(
+    startingTurns = this.state.completedTurns,
+    timeoutMs = 10 * 60 * 1000,
+  ): Promise<ControllerState> {
     return new Promise((resolveWait, reject) => {
+      const timer = setTimeout(() => {
+        cleanup()
+        reject(new Error(`Cathead task timed out after ${Math.round(timeoutMs / 1000)} seconds`))
+      }, timeoutMs)
+      timer.unref()
       const check = (): void => {
         const state = this.state
         if (state.phase === 'failed') {
           cleanup()
           reject(new Error(state.error ?? 'Cathead failed'))
+          return
+        }
+        if (state.phase === 'closed') {
+          cleanup()
+          reject(new Error('Cathead session closed before the task completed'))
           return
         }
         const goalTerminal = !state.goal || state.goal.phase !== 'active'
@@ -306,7 +451,11 @@ export class SessionController {
           resolveWait(state)
         }
       }
-      const cleanup = this.subscribe(check)
+      const unsubscribe = this.subscribe(check)
+      const cleanup = (): void => {
+        clearTimeout(timer)
+        unsubscribe()
+      }
       check()
     })
   }
@@ -334,13 +483,15 @@ export class SessionController {
       const listed = unwrap<{ items: Array<Record<string, unknown>> }>(
         await this.client.request('session.list'),
       )
-      const match = listed.items.find(
-        (item) =>
-          !item.blank &&
-          item.parentSessionId === undefined &&
-          typeof item.cwd === 'string' &&
-          resolve(item.cwd) === this.state.cwd,
-      )
+      const match = [...listed.items]
+        .sort((left, right) => Number(right.updatedAt ?? 0) - Number(left.updatedAt ?? 0))
+        .find(
+          (item) =>
+            !item.blank &&
+            item.parentSessionId === undefined &&
+            typeof item.cwd === 'string' &&
+            resolve(item.cwd) === this.state.cwd,
+        )
       if (match) sessionId = String(match.sessionId)
     }
     if (!sessionId) {
@@ -356,9 +507,12 @@ export class SessionController {
       projections?: { values?: Record<string, unknown> }
     }>(await this.client.request('session.history', { sessionId, maxMessages: 200 }))
     for (const entry of history.events) this.acceptSessionEvent(entry.event, false)
-    const projectedGoal = goalFromProjection(history.projections?.values?.goal)
-    if (projectedGoal) this.state = { ...this.state, goal: projectedGoal }
+    for (const [key, value] of Object.entries(history.projections?.values ?? {})) {
+      this.applyProjection(key, value, false)
+    }
     this.patch({ phase: 'idle' })
+    void this.refreshWorkspace()
+    void this.refreshCatalog()
   }
 
   private accept(notification: BridgeNotification): void {
@@ -402,12 +556,32 @@ export class SessionController {
       case 'session/queue':
         this.patch({ queue: queueFromFrame(frame.items) })
         break
+      case 'session/jobs':
+        this.patch({
+          jobs: array(frame.jobs).map((rawJob): BackgroundJob => {
+            const job = record(rawJob) ?? {}
+            const status = job.status
+            return {
+              id: stringValue(job.id),
+              kind: stringValue(job.kind, 'job'),
+              label: stringValue(job.label),
+              status:
+                status === 'stopping' ||
+                status === 'completed' ||
+                status === 'killed' ||
+                status === 'failed'
+                  ? status
+                  : 'running',
+              ...(typeof job.detail === 'string' ? { detail: job.detail } : {}),
+              startedAt: Number(job.startedAt) || Date.now(),
+              ...(typeof job.finishedAt === 'number' ? { finishedAt: job.finishedAt } : {}),
+            }
+          }),
+        })
+        void this.refreshCatalog()
+        break
       case 'session/projection':
-        if (frame.key === 'goal') {
-          const goal = goalFromProjection(frame.value)
-          this.patch({ goal })
-          if (!goal || goal.phase !== 'active') this.clearAutoTimer()
-        }
+        this.applyProjection(stringValue(frame.key), frame.value, true)
         break
       case 'approval/requested':
         this.patch({
@@ -434,6 +608,8 @@ export class SessionController {
               return {
                 id: String(item.id),
                 question: String(item.question),
+                ...(typeof item.header === 'string' ? { header: item.header } : {}),
+                ...(typeof item.detail === 'string' ? { detail: item.detail } : {}),
                 ...(Array.isArray(item.options)
                   ? {
                       options: item.options.map((option) => {
@@ -448,6 +624,15 @@ export class SessionController {
                     }
                   : {}),
                 ...(item.multiSelect === true ? { multiSelect: true } : {}),
+                ...(record(item.intent)?.kind === 'plan-review' &&
+                typeof record(item.intent)?.approve === 'string'
+                  ? {
+                      intent: {
+                        kind: 'plan-review' as const,
+                        approve: String(record(item.intent)?.approve),
+                      },
+                    }
+                  : {}),
               }
             }),
           },
@@ -526,8 +711,35 @@ export class SessionController {
       )
       const tool = tools.find((item) => item.callId === callId)
       if (emitOutput && tool) this.emitOutput({ type: 'tool', name: tool.name, status, summary })
+      void this.refreshWorkspace()
     } else if (type === 'turn/end') {
       completedTurns += 1
+      streamingText = ''
+      reasoningText = ''
+      if (record(data.reason)?.kind !== 'completed') {
+        tools = tools.map((tool) =>
+          tool.status === 'running'
+            ? { ...tool, status: 'error', summary: tool.summary || 'interrupted', finishedAt: time }
+            : tool,
+        )
+      }
+      void this.refreshWorkspace()
+      void this.refreshCatalog()
+    } else if (type === 'todo/write') {
+      const nextTodos = array(data.todos)
+        .map((rawTodo) => {
+          const todo = record(rawTodo) ?? {}
+          const status = todo.status
+          if (
+            typeof todo.content !== 'string' ||
+            (status !== 'pending' && status !== 'in_progress' && status !== 'completed')
+          ) {
+            return null
+          }
+          return { content: todo.content, status }
+        })
+        .filter((todo): todo is ControllerState['todos'][number] => todo !== null)
+      this.state = { ...this.state, todos: nextTodos }
     } else if (type === 'goal/change') {
       const nextGoal = goalFromChange(data)
       if (nextGoal !== undefined) goal = nextGoal
@@ -545,6 +757,72 @@ export class SessionController {
       lastSeq: Number.isSafeInteger(seq) ? Math.max(this.state.lastSeq, seq) : this.state.lastSeq,
     }
     this.notify()
+  }
+
+  private applyProjection(key: string, value: unknown, notify: boolean): void {
+    const projection = record(value)
+    if (key === 'goal') {
+      const goal = goalFromProjection(value)
+      this.state = { ...this.state, goal }
+      if (!goal || goal.phase !== 'active') this.clearAutoTimer()
+    } else if (key === 'plan' && projection) {
+      this.state = {
+        ...this.state,
+        plan: { active: projection.active === true, pending: projection.pending === true },
+      }
+    } else if (key === 'todos') {
+      const todos = Array.isArray(value)
+        ? value
+            .map((rawTodo) => {
+              const todo = record(rawTodo) ?? {}
+              const status = todo.status
+              return typeof todo.content === 'string' &&
+                (status === 'pending' || status === 'in_progress' || status === 'completed')
+                ? { content: todo.content, status }
+                : null
+            })
+            .filter((todo): todo is ControllerState['todos'][number] => todo !== null)
+        : []
+      this.state = { ...this.state, todos }
+    } else if (key === 'contextPressure' && projection) {
+      this.state = {
+        ...this.state,
+        context: {
+          ...this.state.context,
+          ...(typeof projection.pressureTokens === 'number'
+            ? { pressureTokens: projection.pressureTokens }
+            : {}),
+          ...(typeof projection.projectedTokens === 'number'
+            ? { projectedTokens: projection.projectedTokens }
+            : {}),
+          ...(typeof projection.contextWindow === 'number'
+            ? { contextWindow: projection.contextWindow }
+            : {}),
+        },
+      }
+    } else if (key === 'contextBreakdown' && projection) {
+      this.state = {
+        ...this.state,
+        context: {
+          ...this.state.context,
+          systemTokens: Number(projection.systemTokens) || 0,
+          toolsTokens: Number(projection.toolsTokens) || 0,
+          messageTokens: Number(projection.messageTokens) || 0,
+        },
+      }
+    } else if (key === 'tokenUsage' && projection) {
+      this.state = {
+        ...this.state,
+        context: {
+          ...this.state.context,
+          uncachedInputTokens: Number(projection.uncachedInputTokens) || 0,
+          outputTokens: Number(projection.outputTokens) || 0,
+          cacheReadTokens: Number(projection.cacheReadTokens) || 0,
+          cacheWriteTokens: Number(projection.cacheWriteTokens) || 0,
+        },
+      }
+    }
+    if (notify) this.notify()
   }
 
   private message(
@@ -624,18 +902,40 @@ export function questionResponse(
   interaction: Extract<InteractionRequest, { kind: 'question' }>,
   answer: string,
 ) {
-  const first = interaction.questions[0]
-  const numeric = Number(answer)
-  const option =
-    Number.isSafeInteger(numeric) && numeric > 0 ? first?.options?.[numeric - 1] : undefined
-  const exact = first?.options?.find((candidate) => candidate.label === answer)
-  const selected = option?.label ?? exact?.label
+  return questionsResponse(interaction, [answer])
+}
+
+export function questionsResponse(
+  interaction: Extract<InteractionRequest, { kind: 'question' }>,
+  answers: string[],
+) {
   return {
     sessionId: interaction.sessionId,
     answers: interaction.questions.map((question, index) => ({
       id: question.id,
-      selected: index === 0 && selected ? [selected] : [],
-      ...(index === 0 && answer && !selected ? { custom: answer } : {}),
+      ...answerForQuestion(question, answers[index] ?? ''),
     })),
   }
+}
+
+function answerForQuestion(
+  question: Extract<InteractionRequest, { kind: 'question' }>['questions'][number],
+  answer: string,
+): { selected: string[]; custom?: string } {
+  const parts = question.multiSelect
+    ? answer
+        .split(',')
+        .map((part) => part.trim())
+        .filter(Boolean)
+    : [answer.trim()]
+  const selected = parts
+    .map((part) => {
+      const numeric = Number(part)
+      const option =
+        Number.isSafeInteger(numeric) && numeric > 0 ? question.options?.[numeric - 1] : undefined
+      return option?.label ?? question.options?.find((candidate) => candidate.label === part)?.label
+    })
+    .filter((label): label is string => Boolean(label))
+  const custom = parts.find((part) => part && !selected.includes(part) && !/^\d+$/.test(part))
+  return { selected, ...(custom ? { custom } : {}) }
 }

@@ -18,23 +18,28 @@ export function fitTranscript(
   messages: TranscriptMessage[],
   rowBudget: number,
   width: number,
-): TranscriptMessage[] {
+): Array<TranscriptMessage & { maxRows: number }> {
   const safeWidth = Math.max(12, width)
   let remaining = Math.max(3, rowBudget)
-  const selected: TranscriptMessage[] = []
+  const selected: Array<TranscriptMessage & { maxRows: number }> = []
 
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]!
-    const fullRows = Math.min(6, wrappedRows(message.text, safeWidth)) + 2
+    const contentRows = wrappedRows(message.text, safeWidth)
+    const fullRows = contentRows + 2
     if (fullRows <= remaining) {
-      selected.unshift({ ...message, text: truncateToRows(message.text, safeWidth, 6) })
+      selected.unshift({ ...message, maxRows: contentRows })
       remaining -= fullRows
       continue
     }
     if (selected.length === 0) {
       selected.unshift({
         ...message,
-        text: truncateToRows(message.text, safeWidth, Math.max(1, remaining - 2)),
+        text:
+          message.role === 'assistant'
+            ? message.text
+            : truncateToRows(message.text, safeWidth, Math.max(1, remaining - 2)),
+        maxRows: Math.max(1, remaining - 2),
       })
     }
     break

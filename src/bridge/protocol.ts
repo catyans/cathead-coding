@@ -5,8 +5,13 @@ export const BRIDGE_PROTOCOL = 'cathead.bridge/1' as const
 export type BridgeMethod =
   | 'initialize'
   | 'session.list'
+  | 'session.search'
   | 'session.create'
   | 'session.history'
+  | 'session.models'
+  | 'session.selectModel'
+  | 'session.rename'
+  | 'session.fork'
   | 'session.prompt'
   | 'session.cancel'
   | 'session.updateQueue'
@@ -14,6 +19,10 @@ export type BridgeMethod =
   | 'goal.edit'
   | 'goal.pause'
   | 'goal.resume'
+  | 'subagent.list'
+  | 'subagent.history'
+  | 'subagent.prompt'
+  | 'subagent.interrupt'
   | 'interaction.respond'
   | 'shutdown'
 
@@ -45,8 +54,13 @@ export const bridgeRequestSchema = z.object({
   method: z.enum([
     'initialize',
     'session.list',
+    'session.search',
     'session.create',
     'session.history',
+    'session.models',
+    'session.selectModel',
+    'session.rename',
+    'session.fork',
     'session.prompt',
     'session.cancel',
     'session.updateQueue',
@@ -54,6 +68,10 @@ export const bridgeRequestSchema = z.object({
     'goal.edit',
     'goal.pause',
     'goal.resume',
+    'subagent.list',
+    'subagent.history',
+    'subagent.prompt',
+    'subagent.interrupt',
     'interaction.respond',
     'shutdown',
   ]),

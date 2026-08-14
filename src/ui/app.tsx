@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Box, Text, useApp, useInput, useStdout } from 'ink'
-import TextInput from 'ink-text-input'
 import {
   approvalResponse,
-  questionResponse,
+  questionsResponse,
   type SessionController,
 } from '../controller/session-controller.js'
 import type { ControllerState, TranscriptMessage } from '../controller/types.js'
-import { normalizeDraftChange } from './input.js'
+import { Markdown, markdownBlockCount, markdownPreview } from './markdown.js'
 import { CAT, theme } from './theme.js'
 import { fitTranscript, truncateToRows } from './viewport.js'
 
@@ -39,6 +38,15 @@ function roleColor(message: TranscriptMessage): string {
   return theme.accent
 }
 
+function toolLabel(name: string): string {
+  if (name.includes('bash')) return '终端'
+  if (name.includes('read')) return '读取'
+  if (name.includes('write') || name.includes('edit')) return '编辑'
+  if (name.includes('subagent')) return '子 Agent'
+  if (name.includes('todo')) return '任务清单'
+  return name
+}
+
 export function App({ controller, initialPrompt }: AppProps) {
   const state = useSyncExternalStore(
     controller.subscribe,
@@ -48,39 +56,61 @@ export function App({ controller, initialPrompt }: AppProps) {
   const { exit } = useApp()
   const { stdout } = useStdout()
   const [draft, setDraftState] = useState('')
+  const [cursor, setCursorState] = useState(0)
   const [notice, setNotice] = useState('')
+  const [questionIndex, setQuestionIndex] = useState(0)
+  const [markdownBlock, setMarkdownBlock] = useState(0)
+  const questionAnswers = useRef<string[]>([])
+  const history = useRef<string[]>([])
+  const historyIndex = useRef(-1)
   const draftRef = useRef('')
+  const cursorRef = useRef(0)
   const submitRef = useRef<(raw: string, mode?: 'queue' | 'steer') => void>(() => undefined)
   const exitArmedAt = useRef(0)
   const initialSent = useRef(false)
   const terminalRows = stdout.rows ?? 30
   const terminalColumns = stdout.columns ?? 80
   const toolRows = Math.min(3, state.tools.length)
+  const reasoningRows = state.reasoningText ? 1 : 0
+  const interactionDetailRows =
+    state.interaction?.kind === 'question' && state.interaction.questions[0]?.detail ? 6 : 0
   const accessoryRows =
     (state.goal ? 3 : 0) +
+    (state.todos.length ? Math.min(6, state.todos.length + 2) : 0) +
+    (state.jobs.length || state.subagents.length ? 1 : 0) +
     (state.queue.length ? 1 : 0) +
     (state.interaction
       ? 3 +
+        interactionDetailRows +
         (state.interaction.kind === 'question'
           ? Math.min(4, state.interaction.questions[0]?.options?.length ?? 0)
           : 1)
       : 0)
   const streamingRows = state.streamingText ? 4 : 0
-  const transcriptBudget = terminalRows - 13 - toolRows - accessoryRows - streamingRows
+  const transcriptBudget =
+    terminalRows - 13 - toolRows - reasoningRows - accessoryRows - streamingRows
   const visibleMessages = fitTranscript(state.messages, transcriptBudget, terminalColumns - 4)
   const visibleStreamingText = truncateToRows(state.streamingText, terminalColumns - 4, 3)
+  const currentQuestion =
+    state.interaction?.kind === 'question' ? state.interaction.questions[questionIndex] : undefined
+  const latestAssistant = state.messages.findLast((message) => message.role === 'assistant')
+  const markdownBlocks = latestAssistant ? markdownBlockCount(latestAssistant.text) : 0
 
-  const setDraft = useCallback((value: string) => {
-    const normalized = normalizeDraftChange(value)
-    if (normalized.submit !== undefined) {
-      draftRef.current = ''
-      setDraftState('')
-      queueMicrotask(() => submitRef.current(normalized.submit!))
-      return
-    }
-    draftRef.current = normalized.draft
-    setDraftState(normalized.draft)
+  const setDraft = useCallback((value: string, nextCursor = value.length) => {
+    draftRef.current = value
+    cursorRef.current = Math.min(nextCursor, value.length)
+    setDraftState(value)
+    setCursorState(cursorRef.current)
   }, [])
+
+  const insertDraft = useCallback(
+    (value: string) => {
+      const at = cursorRef.current
+      const next = `${draftRef.current.slice(0, at)}${value}${draftRef.current.slice(at)}`
+      setDraft(next, at + value.length)
+    },
+    [setDraft],
+  )
 
   const close = useCallback(async () => {
     setNotice('正在收好会话…')
@@ -137,8 +167,73 @@ export function App({ controller, initialPrompt }: AppProps) {
           controller.clearTranscript()
           setNotice('已清空当前屏幕；持久会话历史没有删除')
           return true
+        case 'sessions': {
+          const sessions = await controller.listSessions(rest || undefined)
+          setNotice(
+            sessions.length
+              ? sessions
+                  .slice(0, 6)
+                  .map(
+                    (item) =>
+                      `${typeof item.sessionId === 'string' ? item.sessionId.slice(0, 12) : 'session'} ${typeof item.cwd === 'string' ? item.cwd : ''}`,
+                  )
+                  .join(' · ')
+              : '没有匹配的会话',
+          )
+          return true
+        }
+        case 'rename':
+          setNotice(`会话已命名为 ${await controller.renameSession(rest)}`)
+          return true
+        case 'fork':
+          setNotice(`已分叉：cathead --resume ${await controller.forkSession()}`)
+          return true
+        case 'models':
+          await controller.refreshCatalog()
+          setNotice(
+            controller
+              .getSnapshot()
+              .models.slice(0, 8)
+              .map((model) => `${model.provider}/${model.id}`)
+              .join(' · ') || '没有可用模型',
+          )
+          return true
+        case 'model': {
+          const [route = '', effort] = parts
+          const slash = route.indexOf('/')
+          if (slash < 1) throw new Error('用法：/model <provider>/<model> [reasoning-effort]')
+          await controller.selectModel(route.slice(0, slash), route.slice(slash + 1), effort)
+          setNotice(`模型已切换为 ${route}${effort ? ` · ${effort}` : ''}`)
+          return true
+        }
+        case 'context': {
+          const context = controller.getSnapshot().context
+          setNotice(
+            context.contextWindow
+              ? `上下文 ${context.projectedTokens ?? context.pressureTokens ?? 0}/${context.contextWindow} · 累计输出 ${context.outputTokens}`
+              : `累计输入 ${context.uncachedInputTokens} · 输出 ${context.outputTokens}`,
+          )
+          return true
+        }
+        case 'diff':
+          await controller.refreshWorkspace()
+          setNotice(
+            `Git ${controller.getSnapshot().git.branch || '—'} · ${controller.getSnapshot().git.summary}`,
+          )
+          return true
+        case 'agents':
+          await controller.refreshCatalog()
+          setNotice(
+            controller
+              .getSnapshot()
+              .subagents.map((agent) => `${agent.label ?? agent.id.slice(0, 8)}:${agent.activity}`)
+              .join(' · ') || '没有子 Agent',
+          )
+          return true
         case 'help':
-          setNotice('/auto · /continue · /pause · /cancel · /steer · /queue · /clear · /exit')
+          setNotice(
+            '/plan · /compact · /sessions · /rename · /fork · /models · /model · /context · /diff · /agents · /auto · /queue · /exit',
+          )
           return true
         case 'exit':
         case 'quit':
@@ -159,7 +254,10 @@ export function App({ controller, initialPrompt }: AppProps) {
       setNotice('')
       try {
         if (prompt.startsWith('/') && (await runCommand(prompt))) return
-        await controller.send(prompt, mode)
+        history.current = [...history.current.filter((item) => item !== prompt), prompt].slice(-100)
+        historyIndex.current = -1
+        const commandText = await controller.send(prompt, mode)
+        if (commandText) setNotice(commandText)
         if (state.running && mode === 'queue') setNotice('已排到下一 turn')
         if (mode === 'steer') setNotice('已安排在下一个工具边界注入')
       } catch (error) {
@@ -179,6 +277,15 @@ export function App({ controller, initialPrompt }: AppProps) {
     }
   }, [initialPrompt, submit])
 
+  useEffect(() => {
+    questionAnswers.current = []
+    setQuestionIndex(0)
+  }, [state.interaction?.rpcId])
+
+  useEffect(() => {
+    setMarkdownBlock(0)
+  }, [latestAssistant?.id])
+
   useInput((input, key) => {
     if (state.interaction?.kind === 'approval') {
       if (input.toLowerCase() === 'y') {
@@ -190,8 +297,15 @@ export function App({ controller, initialPrompt }: AppProps) {
     }
     if (state.interaction?.kind === 'question' && key.return) {
       const answer = draftRef.current.trim()
+      const answers = [...questionAnswers.current]
+      answers[questionIndex] = answer
       setDraft('')
-      void controller.respondToInteraction(questionResponse(state.interaction, answer))
+      if (questionIndex < state.interaction.questions.length - 1) {
+        questionAnswers.current = answers
+        setQuestionIndex((index) => index + 1)
+      } else {
+        void controller.respondToInteraction(questionsResponse(state.interaction, answers))
+      }
       return
     }
     if (key.escape && state.running) {
@@ -215,8 +329,84 @@ export function App({ controller, initialPrompt }: AppProps) {
       void close()
       return
     }
+    if (key.pageDown && latestAssistant && !state.interaction) {
+      setMarkdownBlock((block) => Math.min(Math.max(0, markdownBlocks - 1), block + 1))
+      return
+    }
+    if (key.pageUp && latestAssistant && !state.interaction) {
+      setMarkdownBlock((block) => Math.max(0, block - 1))
+      return
+    }
     if (key.return && !state.interaction) {
+      if (key.shift || key.ctrl) {
+        insertDraft('\n')
+        return
+      }
       void submit(draftRef.current, key.meta ? 'steer' : 'queue')
+      return
+    }
+    if (key.leftArrow) {
+      const next = Math.max(0, cursorRef.current - 1)
+      cursorRef.current = next
+      setCursorState(next)
+      return
+    }
+    if (key.rightArrow) {
+      const next = Math.min(draftRef.current.length, cursorRef.current + 1)
+      cursorRef.current = next
+      setCursorState(next)
+      return
+    }
+    if (key.home) {
+      const next = draftRef.current.lastIndexOf('\n', Math.max(0, cursorRef.current - 1)) + 1
+      cursorRef.current = next
+      setCursorState(next)
+      return
+    }
+    if (key.end) {
+      const found = draftRef.current.indexOf('\n', cursorRef.current)
+      const next = found < 0 ? draftRef.current.length : found
+      cursorRef.current = next
+      setCursorState(next)
+      return
+    }
+    if (key.backspace) {
+      const at = cursorRef.current
+      if (at > 0)
+        setDraft(`${draftRef.current.slice(0, at - 1)}${draftRef.current.slice(at)}`, at - 1)
+      return
+    }
+    if (key.delete) {
+      const at = cursorRef.current
+      setDraft(`${draftRef.current.slice(0, at)}${draftRef.current.slice(at + 1)}`, at)
+      return
+    }
+    if ((key.upArrow || key.downArrow) && !draftRef.current.includes('\n')) {
+      if (!history.current.length) return
+      historyIndex.current = key.upArrow
+        ? Math.min(history.current.length - 1, historyIndex.current + 1)
+        : Math.max(-1, historyIndex.current - 1)
+      const selected =
+        historyIndex.current < 0
+          ? ''
+          : (history.current[history.current.length - 1 - historyIndex.current] ?? '')
+      setDraft(selected)
+      return
+    }
+    if (key.tab) {
+      insertDraft('  ')
+      return
+    }
+    if (input && !key.ctrl && !key.meta) {
+      if (input.endsWith('\r') && !input.slice(0, -1).includes('\n')) {
+        const at = cursorRef.current
+        const value = input.slice(0, -1)
+        const next = `${draftRef.current.slice(0, at)}${value}${draftRef.current.slice(at)}`
+        setDraft('')
+        queueMicrotask(() => submitRef.current(next))
+        return
+      }
+      insertDraft(input)
     }
   })
 
@@ -226,14 +416,24 @@ export function App({ controller, initialPrompt }: AppProps) {
         <Text color={theme.accent}>{CAT}</Text>
         <Box flexDirection="column" marginLeft={2} flexGrow={1}>
           <Text bold color={theme.accent}>
-            Cathead Coding <Text color={theme.muted}>v0.2</Text>
+            Cathead Coding <Text color={theme.muted}>v0.3</Text>
           </Text>
           <Text color={theme.secondary}>{state.model}</Text>
           <Text color={theme.muted} wrap="truncate-end">
             {state.cwd}
           </Text>
         </Box>
-        <Text color={state.running ? theme.warning : theme.muted}>● {phaseLabel(state)}</Text>
+        <Box flexDirection="column" alignItems="flex-end">
+          <Text color={state.running ? theme.warning : theme.muted}>● {phaseLabel(state)}</Text>
+          <Text color={theme.muted}>
+            {state.plan?.active ? 'PLAN · ' : ''}
+            {state.context.contextWindow
+              ? `${Math.round(((state.context.projectedTokens ?? state.context.pressureTokens ?? 0) / state.context.contextWindow) * 100)}% ctx`
+              : 'ctx —'}
+            {' · '}
+            {state.git.available ? `${state.git.branch} ${state.git.summary}` : 'no git'}
+          </Text>
+        </Box>
       </Box>
 
       <Box flexDirection="column" flexGrow={1} paddingY={1}>
@@ -247,9 +447,20 @@ export function App({ controller, initialPrompt }: AppProps) {
               <Text bold color={roleColor(message)}>
                 {roleLabel(message)}
               </Text>
-              <Text {...(message.role === 'error' ? { color: theme.danger } : {})}>
-                {message.text}
-              </Text>
+              {message.role === 'assistant' ? (
+                <Markdown>
+                  {markdownPreview(
+                    message.text,
+                    Math.max(24, terminalColumns - 6),
+                    message.maxRows,
+                    message.id === latestAssistant?.id ? markdownBlock : 0,
+                  )}
+                </Markdown>
+              ) : (
+                <Text {...(message.role === 'error' ? { color: theme.danger } : {})}>
+                  {message.text}
+                </Text>
+              )}
             </Box>
           ))
         )}
@@ -263,12 +474,26 @@ export function App({ controller, initialPrompt }: AppProps) {
           </Box>
         ) : null}
 
+        {state.reasoningText ? (
+          <Text color={theme.muted} italic wrap="truncate-end">
+            ◌ 正在思考 · {truncateToRows(state.reasoningText, terminalColumns - 8, 1)}
+          </Text>
+        ) : null}
+
         {state.tools.slice(-3).map((tool) => (
-          <Box key={tool.callId}>
+          <Box key={tool.callId} flexDirection="column" paddingLeft={1}>
             <Text color={tool.status === 'error' ? theme.danger : theme.secondary}>
-              {tool.status === 'running' ? '◉' : tool.status === 'done' ? '✓' : '×'} {tool.name}
+              {tool.status === 'running' ? '◉' : tool.status === 'done' ? '✓' : '×'}{' '}
+              {toolLabel(tool.name)}
+              {tool.name !== toolLabel(tool.name) ? (
+                <Text color={theme.muted}> · {tool.name}</Text>
+              ) : null}
             </Text>
-            {tool.summary ? <Text color={theme.muted}> · {tool.summary.slice(0, 100)}</Text> : null}
+            {tool.summary ? (
+              <Text color={theme.muted} wrap="truncate-end">
+                └ {tool.summary.slice(0, Math.max(40, terminalColumns - 10))}
+              </Text>
+            ) : null}
           </Box>
         ))}
       </Box>
@@ -281,6 +506,44 @@ export function App({ controller, initialPrompt }: AppProps) {
           <Text color={theme.muted} wrap="truncate-end">
             {' '}
             {state.goal.objective}
+          </Text>
+        </Box>
+      ) : null}
+
+      {state.todos.length ? (
+        <Box borderStyle="single" borderColor={theme.secondary} paddingX={1} flexDirection="column">
+          <Text bold color={theme.secondary}>
+            任务 {state.todos.filter((todo) => todo.status === 'completed').length}/
+            {state.todos.length}
+          </Text>
+          {state.todos.slice(0, 4).map((todo, index) => (
+            <Text
+              key={`${todo.content}-${index}`}
+              color={
+                todo.status === 'in_progress'
+                  ? theme.warning
+                  : todo.status === 'completed'
+                    ? theme.success
+                    : theme.muted
+              }
+            >
+              {todo.status === 'completed' ? '✓' : todo.status === 'in_progress' ? '●' : '○'}{' '}
+              {todo.content}
+            </Text>
+          ))}
+        </Box>
+      ) : null}
+
+      {state.jobs.length || state.subagents.length ? (
+        <Box>
+          <Text color={theme.secondary}>
+            {state.jobs
+              .map((job) => `${job.status === 'running' ? '◉' : '✓'} ${job.label}`)
+              .join(' · ')}
+            {state.jobs.length && state.subagents.length ? ' · ' : ''}
+            {state.subagents
+              .map((agent) => `🐾 ${agent.label ?? agent.id.slice(0, 8)}:${agent.activity}`)
+              .join(' · ')}
           </Text>
         </Box>
       ) : null}
@@ -305,13 +568,23 @@ export function App({ controller, initialPrompt }: AppProps) {
       ) : state.interaction?.kind === 'question' ? (
         <Box borderStyle="round" borderColor={theme.warning} paddingX={1} flexDirection="column">
           <Text bold color={theme.warning}>
-            {state.interaction.questions[0]?.question ?? 'Agent 有一个问题'}
+            {currentQuestion?.header ? `${currentQuestion.header} · ` : ''}
+            {currentQuestion?.question ?? 'Agent 有一个问题'}
           </Text>
-          {state.interaction.questions[0]?.options?.map((option, index) => (
+          {currentQuestion?.detail ? (
+            <Markdown>
+              {truncateToRows(currentQuestion.detail, Math.max(24, terminalColumns - 8), 6)}
+            </Markdown>
+          ) : null}
+          {currentQuestion?.options?.map((option, index) => (
             <Text key={option.label}>
               {index + 1}. {option.label} {option.description ? `— ${option.description}` : ''}
             </Text>
           ))}
+          <Text color={theme.muted}>
+            问题 {questionIndex + 1}/{state.interaction.questions.length}
+            {currentQuestion?.multiSelect ? ' · 多选用逗号分隔' : ''}
+          </Text>
         </Box>
       ) : null}
 
@@ -323,21 +596,27 @@ export function App({ controller, initialPrompt }: AppProps) {
         <Text bold color={theme.accent}>
           ❯{' '}
         </Text>
-        <TextInput
-          value={draft}
-          onChange={setDraft}
-          placeholder={
-            state.interaction?.kind === 'question' ? '输入选项或回答后回车' : '继续交代任务…'
-          }
-          focus={state.interaction?.kind !== 'approval'}
-          highlightPastedText
-        />
+        {draft ? (
+          <Text>
+            {draft.slice(0, cursor)}
+            <Text inverse>{draft[cursor] ?? ' '}</Text>
+            {draft.slice(cursor + (draft[cursor] ? 1 : 0))}
+          </Text>
+        ) : (
+          <Text color={theme.muted}>
+            {state.interaction?.kind === 'question' ? '输入选项或回答后回车' : '继续交代任务…'}
+            <Text inverse> </Text>
+          </Text>
+        )}
       </Box>
 
       <Box justifyContent="space-between">
-        <Text color={notice ? theme.warning : theme.muted}>
-          {notice || 'Enter 排队 · Alt-Enter steer · Esc 取消'}
-        </Text>
+        <Box flexGrow={1} marginRight={1}>
+          <Text color={notice ? theme.warning : theme.muted} wrap="truncate-end">
+            {notice ||
+              `Enter 发送 · Alt-Enter steer · ↑ 历史 · PgUp/PgDn 阅读${markdownBlocks > 1 ? ` ${markdownBlock + 1}/${markdownBlocks}` : ''} · Esc 取消`}
+          </Text>
+        </Box>
         <Text color={theme.muted}>会话 {state.sessionId.slice(0, 12)}</Text>
       </Box>
     </Box>

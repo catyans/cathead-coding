@@ -56,11 +56,46 @@
       maxBytes: 65536
     maxParallelToolCalls: 4
     toolBash:
-      enableRunInBackground: false
-    toolJobs: false
+      enableRunInBackground: true
+    toolJobs: {}
     goals:
       domain:
         defaultMaxGoalRounds: 16
+
+- id: commands
+  name: '@deepseek-ai/dsh-commands'
+
+- id: command-feedback
+  name: '@deepseek-ai/dsh-command-feedback'
+
+- id: plan-mode
+  name: '@deepseek-ai/dsh-plan-mode'
+  config:
+    section: |-
+      You are in plan mode. Inspect and reason without modifying the workspace. Produce a
+      decision-complete implementation plan and submit it through exit_plan_mode for explicit
+      review. Do not implement until the review approves and plan mode exits.
+
+- id: token-meter
+  name: '@deepseek-ai/dsh-token-meter'
+
+- id: compaction-basic
+  name: '@deepseek-ai/dsh-compaction-basic'
+
+- id: command-compact
+  name: '@deepseek-ai/dsh-command-compact'
+
+- id: tool-result-pruner
+  name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+  config:
+    thresholdChars: 8192
+    headChars: 4096
+    tailChars: 1024
+
+- id: tool-todo
+  name: '@deepseek-ai/dsh-tool-todo'
+  config:
+    allowParallelInProgress: true
 
 - id: sessions
   name: '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -76,8 +111,8 @@
 - id: session-query
   name: '@deepseek-ai/dsh-session-query-sqlite'
   config:
-    path: ':memory:'
-    openAt: never
+    path: !!js process.env.CATHEAD_QUERY_PATH
+    openAt: first-search
 
 - id: agent-default-model
   name: '@deepseek-ai/dsh-agent-default-model'
@@ -90,6 +125,39 @@
 
 - id: subagent
   name: '@deepseek-ai/dsh-subagent'
+
+- id: subagent-spawn
+  name: '@deepseek-ai/dsh-subagent-spawn-in-process'
+  config:
+    providerName: spawn
+
+- id: subagent-fork
+  name: '@deepseek-ai/dsh-subagent-fork-in-process'
+  config:
+    providerName: fork
+
+- id: tool-subagent-control
+  name: '@deepseek-ai/dsh-tool-subagent-control'
+
+- id: tool-subagent-list
+  name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
+
+- id: tool-subagent
+  name: '@deepseek-ai/dsh-tool-subagent'
+  config:
+    provider: spawn
+    toolName: subagent
+    backgroundMode: continuable
+
+- id: tool-subagent-fork
+  name: '@deepseek-ai/dsh-tool-subagent'
+  config:
+    provider: fork
+    toolName: subagent_fork
+    backgroundMode: one-shot
+
+- id: tool-subagent-report
+  name: '@deepseek-ai/dsh-tool-subagent-report'
 
 - id: storage
   name: '@deepseek-ai/dsh-storage'
